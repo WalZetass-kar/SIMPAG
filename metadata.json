@@ -1,0 +1,6 @@
+{
+  "name": "SIMPAG",
+  "description": "Sistem Informasi Manajemen Penjualan Ayam Goreng (Flutter Offline-First & Firebase)",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

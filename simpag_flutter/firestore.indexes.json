@@ -1,0 +1,28 @@
+{
+  "indexes": [
+    {
+      "collectionGroup": "transaksi",
+      "queryScope": "COLLECTION",
+      "fields": [
+        { "fieldPath": "status_trx", "order": "ASCENDING" },
+        { "fieldPath": "tgl_waktu", "order": "DESCENDING" }
+      ]
+    },
+    {
+      "collectionGroup": "detail_transaksi",
+      "queryScope": "COLLECTION",
+      "fields": [
+        { "fieldPath": "id_transaksi", "order": "ASCENDING" }
+      ]
+    },
+    {
+      "collectionGroup": "mutasi",
+      "queryScope": "COLLECTION_GROUP",
+      "fields": [
+        { "fieldPath": "jenis_mutasi", "order": "ASCENDING" },
+        { "fieldPath": "tgl_pencatatan", "order": "DESCENDING" }
+      ]
+    }
+  ],
+  "fieldOverrides": []
+}

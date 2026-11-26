@@ -1,0 +1,266 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // =========================================================================
+    // DEFAULT DENY
+    // =========================================================================
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // =========================================================================
+    // HELPER FUNCTIONS
+    // =========================================================================
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function currentUserDoc() {
+      return get(/databases/$(database)/documents/pengguna/$(request.auth.uid));
+    }
+
+    function hasActiveAccount() {
+      return isSignedIn()
+        && exists(/databases/$(database)/documents/pengguna/$(request.auth.uid))
+        && currentUserDoc().data.status_akun == 'aktif';
+    }
+
+    function currentRole() {
+      return currentUserDoc().data.peran;
+    }
+
+    function isAdmin() {
+      return hasActiveAccount() && currentRole() == 'admin';
+    }
+
+    function isKasir() {
+      return hasActiveAccount() && currentRole() == 'kasir';
+    }
+
+    function isPersediaan() {
+      return hasActiveAccount() && currentRole() == 'persediaan';
+    }
+
+    function hasValidSyncMetadata(data) {
+      return data.keys().hasAll(['createdAt', 'updatedAt', 'createdBy', 'syncStatus', 'deviceId', 'operationId'])
+        && data.createdBy is string
+        && data.createdBy.size() > 0
+        && data.syncStatus is string
+        && data.deviceId is string
+        && data.operationId is string;
+    }
+
+    // =========================================================================
+    // 1. PENGGUNA (SRS Entitas 1)
+    // - Password is NEVER stored in Firestore (managed by Firebase Auth).
+    // - Users cannot escalate or modify their own role or account status.
+    // =========================================================================
+    match /pengguna/{userId} {
+      allow read: if isSignedIn() && (request.auth.uid == userId || isAdmin());
+
+      allow create: if isAdmin()
+        && !('password_hash' in request.resource.data)
+        && request.resource.data.id_pengguna == userId
+        && request.resource.data.nama_pengguna is string
+        && request.resource.data.nama_pengguna.size() >= 2
+        && request.resource.data.username is string
+        && request.resource.data.username.size() >= 3
+        && request.resource.data.email is string
+        && request.resource.data.peran in ['admin', 'kasir', 'persediaan']
+        && request.resource.data.status_akun in ['aktif', 'nonaktif']
+        && hasValidSyncMetadata(request.resource.data);
+
+      allow update: if isAdmin()
+        && !('password_hash' in request.resource.data)
+        && request.resource.data.id_pengguna == resource.data.id_pengguna
+        && request.resource.data.peran in ['admin', 'kasir', 'persediaan']
+        && request.resource.data.status_akun in ['aktif', 'nonaktif']
+        // Prevent admin from accidentally deactivating or demoting themselves
+        && (request.auth.uid != userId || (
+          request.resource.data.peran == resource.data.peran
+          && request.resource.data.status_akun == resource.data.status_akun
+        ));
+
+      allow delete: if false;
+    }
+
+    // =========================================================================
+    // 2. KATEGORI (SRS Entitas 2)
+    // =========================================================================
+    match /kategori/{kategoriId} {
+      allow read: if hasActiveAccount();
+
+      allow create, update: if isAdmin()
+        && request.resource.data.id_kategori == kategoriId
+        && request.resource.data.nama_kategori is string
+        && request.resource.data.nama_kategori.size() >= 2
+        && request.resource.data.nama_kategori.size() <= 80
+        && request.resource.data.keterangan is string
+        && hasValidSyncMetadata(request.resource.data);
+
+      allow delete: if isAdmin();
+    }
+
+    // =========================================================================
+    // 3. PRODUK (SRS Entitas 3)
+    // - BR-04: stok_produk must never be negative (< 0).
+    // - Kasir may update ONLY stok_produk (non-negative) during checkout/cancel.
+    // =========================================================================
+    match /produk/{produkId} {
+      allow read: if hasActiveAccount();
+
+      allow create: if isAdmin()
+        && request.resource.data.id_produk == produkId
+        && request.resource.data.id_kategori is string
+        && request.resource.data.nama_produk is string
+        && request.resource.data.nama_produk.size() >= 2
+        && request.resource.data.harga_jual is int
+        && request.resource.data.harga_jual > 0
+        && request.resource.data.stok_produk is int
+        && request.resource.data.stok_produk >= 0
+        && request.resource.data.status_produk in ['tersedia', 'habis', 'nonaktif']
+        && hasValidSyncMetadata(request.resource.data);
+
+      allow update: if (
+        isAdmin()
+        && request.resource.data.id_produk == resource.data.id_produk
+        && request.resource.data.harga_jual is int
+        && request.resource.data.harga_jual > 0
+        && request.resource.data.stok_produk is int
+        && request.resource.data.stok_produk >= 0
+        && request.resource.data.status_produk in ['tersedia', 'habis', 'nonaktif']
+      ) || (
+        isKasir()
+        && request.resource.data.diff(resource.data).affectedKeys()
+             .hasOnly(['stok_produk', 'status_produk', 'updatedAt', 'syncStatus', 'operationId', 'deviceId'])
+        && request.resource.data.stok_produk is int
+        && request.resource.data.stok_produk >= 0
+        && request.resource.data.status_produk in ['tersedia', 'habis', 'nonaktif']
+      );
+
+      allow delete: if isAdmin();
+    }
+
+    // =========================================================================
+    // 4. TRANSAKSI (SRS Entitas 4)
+    // - BR-01, BR-02, BR-05: Unique ID, valid payment & change, immutable totals,
+    //   cancellation requires non-empty alasan_batal.
+    // =========================================================================
+    match /transaksi/{transaksiId} {
+      allow read: if isAdmin() || isKasir();
+
+      allow create: if (isAdmin() || isKasir())
+        && request.resource.data.id_transaksi == transaksiId
+        && request.resource.data.id_pengguna == request.auth.uid
+        && request.resource.data.total_omset is int
+        && request.resource.data.total_omset > 0
+        && request.resource.data.metode_bayar in ['tunai', 'qris']
+        && request.resource.data.jumlah_bayar is int
+        && request.resource.data.jumlah_bayar >= request.resource.data.total_omset
+        && request.resource.data.kembalian is int
+        && request.resource.data.kembalian == (request.resource.data.jumlah_bayar - request.resource.data.total_omset)
+        && request.resource.data.status_trx == 'lunas'
+        && hasValidSyncMetadata(request.resource.data);
+
+      // Only authorized cancellation transition: lunas -> batal with alasan_batal
+      allow update: if (isAdmin() || (isKasir() && resource.data.id_pengguna == request.auth.uid))
+        && resource.data.status_trx == 'lunas'
+        && request.resource.data.status_trx == 'batal'
+        && request.resource.data.alasan_batal is string
+        && request.resource.data.alasan_batal.size() >= 5
+        && request.resource.data.total_omset == resource.data.total_omset
+        && request.resource.data.id_transaksi == resource.data.id_transaksi
+        && request.resource.data.id_pengguna == resource.data.id_pengguna;
+
+      allow delete: if false;
+    }
+
+    // =========================================================================
+    // 5. DETAIL_TRANSAKSI (SRS Entitas 5)
+    // - BR-02: subtotal == jumlah_beli * harga_satuan
+    // =========================================================================
+    match /detail_transaksi/{detailId} {
+      allow read: if isAdmin() || isKasir();
+
+      allow create: if (isAdmin() || isKasir())
+        && request.resource.data.id_detail == detailId
+        && request.resource.data.id_transaksi is string
+        && request.resource.data.id_produk is string
+        && request.resource.data.jumlah_beli is int
+        && request.resource.data.jumlah_beli > 0
+        && request.resource.data.harga_satuan is int
+        && request.resource.data.harga_satuan > 0
+        && request.resource.data.subtotal is int
+        && request.resource.data.subtotal == (request.resource.data.jumlah_beli * request.resource.data.harga_satuan)
+        && hasValidSyncMetadata(request.resource.data);
+
+      allow update, delete: if false;
+    }
+
+    // =========================================================================
+    // 6. PERSEDIAAN_BAHAN (SRS Entitas 6) + MUTASI SUBCOLLECTION
+    // - BR-03, BR-04: Stock >= 0, stok_masuk requires harga_modal > 0
+    // =========================================================================
+    match /persediaan_bahan/{bahanId} {
+      allow read: if isAdmin() || isPersediaan();
+
+      allow create: if (isAdmin() || isPersediaan())
+        && request.resource.data.id_bahan == bahanId
+        && request.resource.data.id_pengguna == request.auth.uid
+        && request.resource.data.nama_bahan is string
+        && request.resource.data.nama_bahan.size() >= 2
+        && request.resource.data.satuan is string
+        && request.resource.data.satuan.size() >= 1
+        && request.resource.data.jumlah is number
+        && request.resource.data.jumlah >= 0
+        && request.resource.data.harga_modal is int
+        && request.resource.data.harga_modal >= 0
+        && request.resource.data.jenis_mutasi in ['stok_masuk', 'pemakaian', 'master']
+        && hasValidSyncMetadata(request.resource.data);
+
+      allow update: if (isAdmin() || isPersediaan())
+        && request.resource.data.id_bahan == resource.data.id_bahan
+        && request.resource.data.jumlah is number
+        && request.resource.data.jumlah >= 0
+        && request.resource.data.harga_modal is int
+        && request.resource.data.harga_modal >= 0
+        && request.resource.data.jenis_mutasi in ['stok_masuk', 'pemakaian', 'master'];
+
+      allow delete: if isAdmin();
+
+      match /mutasi/{mutasiId} {
+        allow read: if isAdmin() || isPersediaan();
+
+        allow create: if (isAdmin() || isPersediaan())
+          && request.resource.data.id_mutasi == mutasiId
+          && request.resource.data.id_bahan == bahanId
+          && request.resource.data.id_pengguna == request.auth.uid
+          && request.resource.data.jumlah_mutasi is number
+          && request.resource.data.jumlah_mutasi > 0
+          && request.resource.data.saldo_sesudah is number
+          && request.resource.data.saldo_sesudah >= 0
+          && request.resource.data.jenis_mutasi in ['stok_masuk', 'pemakaian', 'koreksi']
+          && request.resource.data.harga_modal is int
+          && (request.resource.data.jenis_mutasi != 'stok_masuk' || request.resource.data.harga_modal > 0)
+          && hasValidSyncMetadata(request.resource.data);
+
+        allow update, delete: if false;
+      }
+    }
+
+    // =========================================================================
+    // IMMUTABLE AUDIT TRAIL (Cancellations & Administrative Actions)
+    // =========================================================================
+    match /audit_logs/{logId} {
+      allow read: if isAdmin();
+      allow create: if hasActiveAccount()
+        && request.resource.data.id_pengguna == request.auth.uid
+        && request.resource.data.aksi is string
+        && request.resource.data.entitas is string
+        && request.resource.data.entitas_id is string;
+      allow update, delete: if false;
+    }
+  }
+}
